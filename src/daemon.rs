@@ -1,8 +1,10 @@
-//! The `rbkeeperd run` state machine (rbkeeper-unlock-v1 §5–§9).
+//! The `rbkeeperd run` state machine (rbkeeper-unlock-v1 §5–§9, with the hybrid
+//! post-quantum unlock of rbkeeper-unlock-v2).
 //!
 //! ```text
 //!   locked ──unlock_request──▶ waiting ──approved──▶ unlocked (keeper WS, fills)
-//!     ▲                          │ timeout/cancel: same EK, fresh nonce+ts
+//!     ▲                          │ timeout/cancel: same EKs, fresh nonce+ts
+//!     │                          │ 1008 malformed on a v2 request: plain v1 request at once
 //!     │                          │ denied: ~60 min, 1013: the hour, 1008: stop
 //!     │                          │ 1008 stale timestamp: 30 s…5 min, replayed nonce: at once
 //!     └── wipe token+password ◀──┴── keeper close 1008 / 401 / vault key mismatch
@@ -31,7 +33,7 @@ use zeroize::Zeroizing;
 
 use crate::identity::Identity;
 use crate::serve;
-use crate::unlock::{self, Answer, EphemeralKey, RequestFields, UnlockPayload};
+use crate::unlock::{self, Answer, EphemeralKeys, Offer, RequestFields, UnlockPayload, Version};
 use crate::vault::{self, Vault, VaultError};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -48,6 +50,9 @@ const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 /// 1008 reason (`unlock_request rejected`, `malformed …`, anything new) stays fatal.
 const REASON_STALE_TS: &str = "stale timestamp";
 const REASON_REPLAYED_NONCE: &str = "replayed nonce";
+/// What a service from before v2 answers to an `unlock_request_v2`. On a v2 request it
+/// means "ask with v1" (v2 §7); on a v1 request it stays fatal.
+const REASON_MALFORMED: &str = "malformed unlock_request";
 
 /// Everything the daemon needs besides its identity. All waits are fields so the
 /// integration tests can shrink them; `Config::new` has the production values.
@@ -80,6 +85,9 @@ pub struct Config {
     /// The server pings every 25 s; this much silence means the socket is dead.
     pub dead_after: Duration,
     pub connect_timeout: Duration,
+    /// Let Keepers and services that only know v1 unlock this daemon: the `v1` offer in
+    /// a v2 request and the plain v1 fallback. On until v1 is dropped (v2 §8).
+    pub allow_v1: bool,
 }
 
 /// The server allows 300 s for a person to answer; the daemon must not give up first.
@@ -103,6 +111,7 @@ impl Config {
             vault_poll: Duration::from_secs(10 * 60),
             dead_after: Duration::from_secs(90),
             connect_timeout: Duration::from_secs(20),
+            allow_v1: true,
         }
     }
 
@@ -214,34 +223,46 @@ enum Attempt {
     StaleClock,
     /// 1008 `replayed nonce`: the server has seen this nonce in its window.
     ReplayedNonce,
+    /// 1008 `malformed unlock_request` for a v2 request: the service predates v2.
+    V2Refused,
     Rejected(String),
     Failed(String),
 }
 
-fn new_ephemeral(cfg: &Config, identity: &Identity) -> EphemeralKey {
-    let ek = EphemeralKey::generate();
+fn new_ephemeral(cfg: &Config, identity: &Identity) -> EphemeralKeys {
+    let keys = EphemeralKeys::generate();
+    let older = if cfg.allow_v1 {
+        format!("; a Keeper without post-quantum unlock shows {}", unlock::comparison_code(&keys.v1.public_raw(), &cfg.boot_id))
+    } else {
+        String::new()
+    };
     info!(
-        "unlock: {} on boot {} — comparison code {} (check it on the Keeper before approving)",
+        "unlock: {} on boot {} — comparison code {} (check it on the Keeper before approving{})",
         identity.headless_id(),
         cfg.boot_id,
-        unlock::comparison_code(&ek.public_raw(), &cfg.boot_id)
+        unlock::comparison_code(&keys.v2.public_raw(), &cfg.boot_id),
+        older
     );
-    ek
+    keys
 }
 
 /// Ask a person on a desktop Keeper to unlock this boot, until one approves.
 /// Errors only on a 1008 refusal of the identity; a 1008 for the clock or the nonce
-/// asks again with a fresh ts and nonce and the same EK, as for timeout/cancel.
+/// asks again with a fresh ts and nonce and the same EKs, as for timeout/cancel.
+/// Every round starts with v2; only the request right after a `V2Refused` is plain v1, so
+/// the daemon returns to v2 by itself once the service knows it.
 pub async fn unlock(cfg: &Config, identity: &Identity) -> Result<UnlockPayload, Fatal> {
-    let mut ek = new_ephemeral(cfg, identity);
+    let mut keys = new_ephemeral(cfg, identity);
+    let mut offer = first_offer(cfg);
     let mut backoff = Backoff::new(cfg.retry_min, cfg.retry_max);
     let mut skew = Backoff::new(cfg.skew_retry_min, cfg.skew_retry_max);
     let mut replays = 0u32;
     loop {
-        if ek.is_spent() {
-            ek = new_ephemeral(cfg, identity);
+        if keys.is_spent() {
+            keys = new_ephemeral(cfg, identity);
         }
-        let attempt = unlock_attempt(cfg, identity, &mut ek).await;
+        let attempt = unlock_attempt(cfg, identity, &mut keys, offer).await;
+        offer = first_offer(cfg);
         if !matches!(attempt, Attempt::StaleClock) {
             skew.reset();
         }
@@ -250,7 +271,7 @@ pub async fn unlock(cfg: &Config, identity: &Identity) -> Result<UnlockPayload, 
         }
         match attempt {
             Attempt::Unlocked(payload) => {
-                ek.wipe();
+                keys.wipe();
                 return Ok(payload);
             }
             Attempt::Denied => {
@@ -279,7 +300,7 @@ pub async fn unlock(cfg: &Config, identity: &Identity) -> Result<UnlockPayload, 
             }
             Attempt::ReplayedNonce => {
                 replays += 1;
-                // A fresh 128-bit nonce never repeats, so a second replay in a row is the
+                // A fresh nonce (64 random bits) does not repeat, so a second replay in a row is the
                 // server's doing: back off like a transport failure instead of spinning.
                 if replays == 1 {
                     warn!("unlock: server saw this nonce before (1008 {}); asking again with a fresh one", REASON_REPLAYED_NONCE);
@@ -289,8 +310,16 @@ pub async fn unlock(cfg: &Config, identity: &Identity) -> Result<UnlockPayload, 
                     sleep(d).await;
                 }
             }
+            Attempt::V2Refused => {
+                warn!(
+                    "unlock: the server does not accept the post-quantum unlock (1008 {}); asking with v1, whose answer is sealed with X25519 only — comparison code {}",
+                    REASON_MALFORMED,
+                    unlock::comparison_code(&keys.v1.public_raw(), &cfg.boot_id)
+                );
+                offer = Offer::V1;
+            }
             Attempt::Rejected(reason) => {
-                ek.wipe();
+                keys.wipe();
                 return Err(Fatal(format!(
                     "server refused this identity (1008 {}); is it enrolled and pinned on a Keeper?",
                     reason
@@ -305,7 +334,15 @@ pub async fn unlock(cfg: &Config, identity: &Identity) -> Result<UnlockPayload, 
     }
 }
 
-async fn unlock_attempt(cfg: &Config, identity: &Identity, ek: &mut EphemeralKey) -> Attempt {
+fn first_offer(cfg: &Config) -> Offer {
+    if cfg.allow_v1 {
+        Offer::V2AndV1
+    } else {
+        Offer::V2
+    }
+}
+
+async fn unlock_attempt(cfg: &Config, identity: &Identity, keys: &mut EphemeralKeys, offer: Offer) -> Attempt {
     let req = match cfg.ws_url(HEADLESS_WS_PATH).as_str().into_client_request() {
         Ok(r) => r,
         Err(e) => return Attempt::Failed(describe(&e)),
@@ -314,14 +351,20 @@ async fn unlock_attempt(cfg: &Config, identity: &Identity, ek: &mut EphemeralKey
         Ok(ws) => ws,
         Err(e) => return Attempt::Failed(format!("connect: {}", describe(&e))),
     };
+    let (version, eph_pub, v1_offer) = match offer {
+        Offer::V2AndV1 => (Version::V2, keys.v2.public_b64(), Some(keys.v1.public_b64())),
+        Offer::V2 => (Version::V2, keys.v2.public_b64(), None),
+        Offer::V1 => (Version::V1, keys.v1.public_b64(), None),
+    };
     let fields = RequestFields {
+        version,
         headless_id: identity.headless_id(),
         boot_id: cfg.boot_id.clone(),
-        eph_pub: ek.public_b64(),
+        eph_pub,
         ts: now_secs(),
         nonce: unlock::fresh_nonce(),
     };
-    let frame = match fields.signed_frame(identity) {
+    let frame = match fields.signed_frame(identity, v1_offer.as_deref()) {
         Ok(f) => f,
         // boot_id comes from the kernel; a non-ASCII one cannot be signed (§2).
         Err(e) => return Attempt::Rejected(e.to_string()),
@@ -329,13 +372,13 @@ async fn unlock_attempt(cfg: &Config, identity: &Identity, ek: &mut EphemeralKey
     if let Err(e) = ws.send(Message::Text(frame)).await {
         return Attempt::Failed(format!("send: {}", describe(&e)));
     }
-    let result = await_answer(cfg, identity, ek, &mut ws).await;
+    let result = await_answer(cfg, identity, keys, offer, &mut ws).await;
     // A disconnect is how the daemon cancels; after an answer the server closes anyway.
     let _ = ws.close(None).await;
     result
 }
 
-async fn await_answer(cfg: &Config, identity: &Identity, ek: &mut EphemeralKey, ws: &mut Ws) -> Attempt {
+async fn await_answer(cfg: &Config, identity: &Identity, keys: &mut EphemeralKeys, offer: Offer, ws: &mut Ws) -> Attempt {
     let deadline = Instant::now() + cfg.unlock_wait;
     let mut pending: Option<String> = None;
     loop {
@@ -361,16 +404,15 @@ async fn await_answer(cfg: &Config, identity: &Identity, ek: &mut EphemeralKey, 
                     Ok(None) => continue,
                     Ok(Some(Answer::Denied)) => return Attempt::Denied,
                     Ok(Some(Answer::Resolved(status))) => return Attempt::Resolved(status),
-                    Ok(Some(Answer::Approved { enc, ciphertext })) => {
-                        let info = unlock::hpke_info(&identity.headless_id(), &cfg.boot_id);
-                        // `open` consumes the private key whatever the outcome (§8: zeroize EK).
-                        let pt = match ek.open(info.as_bytes(), rid.as_bytes(), &enc, &ciphertext) {
+                    Ok(Some(Answer::Approved(sealed))) => {
+                        // `open` consumes both private keys whatever the outcome (v2 §5).
+                        let pt = match keys.open(offer, &identity.headless_id(), &cfg.boot_id, rid, &sealed) {
                             Ok(pt) => pt,
                             Err(e) => return Attempt::Failed(format!("approved response does not open: {}", e)),
                         };
                         return match UnlockPayload::parse(&pt) {
                             Ok(p) => {
-                                info!("unlock: approved (vault format {})", p.vault_format.as_str());
+                                info!("unlock: approved with {:?} (vault format {})", sealed.version, p.vault_format.as_str());
                                 Attempt::Unlocked(p)
                             }
                             Err(e) => Attempt::Failed(e.to_string()),
@@ -385,6 +427,7 @@ async fn await_answer(cfg: &Config, identity: &Identity, ek: &mut EphemeralKey, 
                     Some(CLOSE_POLICY) => match reason.as_str() {
                         REASON_STALE_TS => Attempt::StaleClock,
                         REASON_REPLAYED_NONCE => Attempt::ReplayedNonce,
+                        REASON_MALFORMED if offer == Offer::V2AndV1 => Attempt::V2Refused,
                         _ => Attempt::Rejected(reason),
                     },
                     Some(CLOSE_TRY_AGAIN_LATER) => Attempt::RateLimited(reason),

@@ -8,10 +8,15 @@ Use GitHub's **private vulnerability reporting** on this repository
 ## Threat model, in short
 
 - The daemon authenticates with an Ed25519 identity that never leaves the host. Each
-  unlock is sealed to a per-boot X25519 key held only in RAM. A person approves every
+  unlock is sealed to an ephemeral key held only in RAM. A person approves every
   unlock on a desktop Keeper after comparing a code. The server relays messages and
   never sees plaintext.
-- Nothing depends on this code or the rbkeeper-unlock-v1 spec being secret.
+- **Unlock v2 seals that answer to a hybrid post-quantum key** (X-Wing: ML-KEM-768 +
+  X25519), so a recorded answer stays closed even if X25519 is broken later. It does not
+  protect answers already sent with v1, unlocks approved on a Keeper that only knows v1, or
+  the TLS connections. A desktop Keeper with v2 refuses a request from this daemon that was
+  downgraded to v1. See README "What unlock v2 protects".
+- Nothing depends on this code or the rbkeeper-unlock specs being secret.
 - **Root on the host can read the vault while the daemon is unlocked.** See README
   "Limits" and DEPLOY.md §0. Enroll only hosts whose root you trust.
 - **Anyone holding the account's API key** can get every field marked **auto** while

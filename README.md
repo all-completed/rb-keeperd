@@ -11,7 +11,9 @@ That way an agent can log into a session, or pay, while every desktop Keeper is 
 
 The protocol is **rbkeeper-unlock-v1**, shared with the desktop Keeper
 ([all-completed/remote-browser-keeper](https://github.com/all-completed/remote-browser-keeper),
-`docs/rbkeeper-unlock-v1.md`). The vectors under `tests/vectors/` are synthetic and public.
+`docs/rbkeeper-unlock-v1.md`), with the hybrid post-quantum unlock of **rbkeeper-unlock-v2**
+(`docs/rbkeeper-unlock-v2.md` in remote-browser-service; below, "What unlock v2 protects").
+The vectors under `tests/vectors/` are synthetic and public.
 Security rests on keys and on a person approving each unlock, not on the code being secret.
 Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
@@ -45,8 +47,8 @@ the private key, and no secret is ever read from argv or the environment.
 Exit codes:
 
 - `0`: SIGTERM or interrupt, after wiping the keys.
-- `78`: the server refused the identity (WebSocket close 1008 other than a stale timestamp
-  or a replayed nonce), or the host or config is
+- `78`: the server refused the identity (WebSocket close 1008 other than a stale timestamp,
+  a replayed nonce or a refused v2 request), or the host or config is
   wrong (plain swap, a bad identity file, a failed `mlockall`). The unit doesn't restart it.
 - `2`: a usage error.
 
@@ -59,17 +61,27 @@ Exit codes:
      crate owns, and it refuses to start (exit 78) unless `vm.swapusage` says `(encrypted)`.
      The boot id is `kern.bootsessionuuid`, lowercased (Linux: `/proc/sys/kernel/random/boot_id`).
 2. **Unlock (spec §4–§6):**
-   - It creates a fresh X25519 ephemeral key in RAM. The key is never written anywhere.
-   - It signs `unlock_request` (JCS over type, headless_id, boot_id, eph_pub, ts, nonce) and
-     logs the public comparison code `XXXX-XXXX`, then waits for `unlock_pending {request_id}`.
+   - It creates two separate ephemeral keys in RAM: X-Wing (ML-KEM-768 + X25519) for v2 and
+     X25519 for v1. They are never written anywhere.
+   - It signs `unlock_request_v2` (JCS over type, suite, headless_id, boot_id, eph_pub, ts,
+     nonce). Its `v1` member offers the X25519 key, with its own signature, to Keepers that
+     only know v1. It logs the public comparison code `XXXX-XXXX` of both keys, then waits
+     for `unlock_pending {request_id}`.
+   - Every nonce ends in the marker `RBKPQ-v2`, in v1 requests too. It is signed, so a v2
+     Keeper that receives only a v1 request knows v2 was stripped, and refuses it.
    - It accepts only an `unlock_response` whose `request_id` matches, then HPKE-opens it
-     (X25519-HKDF-SHA256 / HKDF-SHA256 / ChaCha20-Poly1305, info `rbkeeper-unlock-v1|hid|boot_id`,
-     aad `request_id`). After that the ephemeral key is zeroized.
+     (HKDF-SHA256 / ChaCha20-Poly1305, aad `request_id`): with `"v":2` by the X-Wing key and
+     info `rbkeeper-unlock-v2|hid|boot_id`, without `v` by the X25519 key and info
+     `rbkeeper-unlock-v1|hid|boot_id`. A version the request did not offer is refused. After
+     the first answer both keys are zeroized.
+   - A service from before v2 closes the request with 1008 `malformed unlock_request`. The
+     daemon then logs a warning and at once sends a plain v1 `unlock_request`. The next
+     round starts with v2 again.
    - It waits up to the server's 300 s. On timeout or cancel it retries with a fresh
      nonce and ts. Deny means about 60 min of backoff; 1013 means waiting the hour.
      1008 `stale timestamp` (clock off by more than 120 s) logs `clock is off — check NTP`
      and asks again after 30 s, 60 s, … capped at 5 min; 1008 `replayed nonce` asks again
-     at once. Both use a fresh nonce and ts and keep the same ephemeral key. Any other
+     at once. Both use a fresh nonce and ts and keep the same ephemeral keys. Any other
      1008 means stop with exit 78.
 3. **Keeper connection:**
    - It connects to `/api/keeper/ws` with the device token from the unlock payload and
@@ -108,6 +120,23 @@ Exit codes:
      token, password and vault, and it asks for a new unlock.
    - SIGTERM wipes everything and exits.
 
+## What unlock v2 protects
+
+The answer to an unlock carries the vault password and a device token, and passes through the
+server. With v1 it is sealed to an X25519 key alone, so whoever records it can open it once
+X25519 is broken, for example by a future quantum computer. With v2 it stays closed as long as
+either ML-KEM-768 or X25519 holds. The log says which one was used: `unlock: approved with V2`.
+
+v2 does **not** protect:
+
+- **answers already sent with v1.** Once the server, this daemon and every desktop Keeper run
+  v2, change the vault password and approve each daemon once more;
+- **an unlock approved on a Keeper that only knows v1**, or through a server that does. Both
+  still work, with v1. While such a Keeper is connected, a dishonest server can show the
+  request to that one only;
+- **the TLS connections**, which carry the device token and the encrypted vault (issue #17);
+- the Ed25519 signatures. They only have to hold at the moment they are checked.
+
 ## Reading of the spec
 
 §9 is titled `secret_request`, but its rules (all fields auto, no code fields, host
@@ -137,9 +166,9 @@ Keeper never answers one.
   the whole HTTP upgrade request, and that includes the `Authorization: Bearer` header.
   `tests/integration.rs` captures the logs of a full unlock+fill run and asserts that no
   secret appears in them.
-- **The `hpke` crate doesn't zeroize its X25519 key by default.** `x25519-dalek` is a
-  direct dependency only so that its `zeroize` feature is turned on, and a compile-time
-  check in `unlock.rs` fails the build if it is lost.
+- **The ephemeral keys are types of `x25519-dalek` and `x-wing`**, which wipe them only with
+  their `zeroize` feature. Both are direct dependencies only to keep that feature on, and a
+  compile-time check in `unlock.rs` fails the build if it is lost.
 
 ### macOS: weaker guarantees
 
@@ -185,7 +214,7 @@ macOS arm64/Intel: `cargo test`, clippy `-D warnings`, a smoke test of the binar
 
 ```
 src/identity.rs   Ed25519 identity: file checks (0600, owner, size), headless_id, rbk1- fingerprint
-src/unlock.rs     unlock_request signing (JCS), comparison code, HPKE open of the payload
+src/unlock.rs     request signing (JCS, v1 and v2), comparison codes, HPKE open of the payload
 src/vault.rs      vault pull + decrypt (both formats), secret_id check
 src/serve.rs      the silent-fill decision
 src/daemon.rs     the unlock / connect / serve / lock state machine
