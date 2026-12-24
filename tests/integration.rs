@@ -12,9 +12,8 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use futures_util::{SinkExt, StreamExt};
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
-use hpke::kem::X25519HkdfSha256;
+use hpke::kem::{X25519HkdfSha256, XWing};
 use hpke::{Deserializable, Kem, OpModeS, Serializable};
-use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,7 +29,7 @@ use url::Url;
 
 use rb_keeperd::daemon::{self, Config};
 use rb_keeperd::identity::Identity;
-use rb_keeperd::unlock::{hpke_info, RequestFields};
+use rb_keeperd::unlock::{comparison_code, hpke_info, RequestFields, Version, NONCE_MARKER, SUITE_V2};
 use rb_keeperd::vault::{encrypt_for_tests, Format};
 
 // Distinctive fixture secrets: none of them may ever appear in the log.
@@ -324,37 +323,80 @@ fn config(port: u16) -> Config {
     c
 }
 
-fn signed_fields(frame: &Value) -> RequestFields {
-    let s = |k: &str| frame[k].as_str().unwrap().to_string();
-    RequestFields { headless_id: s("headless_id"), boot_id: s("boot_id"), eph_pub: s("eph_pub"), ts: frame["ts"].as_i64().unwrap(), nonce: s("nonce") }
+/// The v1 `unlock_request` that a `v1` offer stands for, as the service rebuilds it for
+/// Keepers that only know v1 (v2 §4).
+fn v1_offer(frame: &Value) -> Value {
+    json!({"type": "unlock_request", "headless_id": frame["headless_id"], "boot_id": frame["boot_id"],
+           "eph_pub": frame["v1"]["eph_pub"], "ts": frame["ts"], "nonce": frame["nonce"], "sig": frame["v1"]["sig"]})
 }
 
-/// What the server checks on the first headless frame (§4).
-fn assert_valid_request(frame: &Value, id: &Identity) {
-    assert_eq!(frame["type"], "unlock_request");
+/// One signed request, v1 or v2 without its offer: exact field set, fresh ts, signature.
+fn assert_signed(frame: &Value, id: &Identity) {
+    let (version, members, key_len) = match frame["type"].as_str().unwrap() {
+        "unlock_request" => (Version::V1, 7, 32),
+        "unlock_request_v2" => (Version::V2, 8, 1216),
+        other => panic!("unexpected request type {}", other),
+    };
     assert_eq!(frame["headless_id"], id.headless_id());
     assert_eq!(frame["boot_id"], BOOT);
     let keys: Vec<&String> = frame.as_object().unwrap().keys().collect();
-    assert_eq!(keys.len(), 7, "{:?}", keys);
+    assert_eq!(keys.len(), members, "{:?}", keys);
+    if version == Version::V2 {
+        assert_eq!(frame["suite"], SUITE_V2);
+    }
+    assert_eq!(B64.decode(frame["eph_pub"].as_str().unwrap()).unwrap().len(), key_len);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     assert!((frame["ts"].as_i64().unwrap() - now).abs() <= 120);
-    let sig: [u8; 64] = B64.decode(frame["sig"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let s = |k: &str| frame[k].as_str().unwrap().to_string();
+    let fields = RequestFields {
+        version,
+        headless_id: s("headless_id"),
+        boot_id: s("boot_id"),
+        eph_pub: s("eph_pub"),
+        ts: frame["ts"].as_i64().unwrap(),
+        nonce: s("nonce"),
+    };
+    let sig: [u8; 64] = B64.decode(s("sig")).unwrap().try_into().unwrap();
     let vk = VerifyingKey::from_bytes(&id.public_raw()).unwrap();
-    vk.verify(&signed_fields(frame).signing_bytes().unwrap(), &Signature::from_bytes(&sig)).expect("signature verifies");
+    vk.verify(&fields.signing_bytes().unwrap(), &Signature::from_bytes(&sig)).expect("signature verifies");
 }
 
-fn seal(eph_pub_b64: &str, info: &str, aad: &str, pt: &[u8]) -> (String, String) {
-    let pk = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(&B64.decode(eph_pub_b64).unwrap()).unwrap();
-    let (enc, ct) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256, _>(
-        &OpModeS::Base,
-        &pk,
-        info.as_bytes(),
-        pt,
-        aad.as_bytes(),
-        &mut OsRng,
-    )
-    .unwrap();
+/// Without the marker a Keeper cannot tell a downgrade from an old daemon (v2 §3, §6).
+fn assert_nonce_marker(frame: &Value) {
+    let nonce = B64.decode(frame["nonce"].as_str().unwrap()).unwrap();
+    assert_eq!(nonce.len(), 16);
+    assert_eq!(&nonce[8..], NONCE_MARKER, "every signed request carries the marker: {}", frame["type"]);
+}
+
+/// The normal first frame: v2 with a v1 offer, each with its own key and signature.
+fn assert_valid_request(frame: &Value, id: &Identity) {
+    assert_eq!(frame["type"], "unlock_request_v2");
+    let mut v2 = frame.clone();
+    let offer = v2.as_object_mut().unwrap().remove("v1").expect("a v1 offer");
+    assert_eq!(offer.as_object().unwrap().len(), 2, "{:?}", offer);
+    assert_signed(&v2, id);
+    assert_signed(&v1_offer(frame), id);
+    let v2_key = B64.decode(frame["eph_pub"].as_str().unwrap()).unwrap();
+    assert_ne!(v2_key[1184..], B64.decode(offer["eph_pub"].as_str().unwrap()).unwrap()[..], "the offer has its own X25519 key");
+}
+
+fn seal_to<K: Kem>(eph_pub_b64: &str, info: &str, aad: &str, pt: &[u8]) -> (String, String) {
+    let pk = K::PublicKey::from_bytes(&B64.decode(eph_pub_b64).unwrap()).unwrap();
+    let (enc, ct) =
+        hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, K>(&OpModeS::Base, &pk, info.as_bytes(), pt, aad.as_bytes()).unwrap();
     (B64.encode(enc.to_bytes()), B64.encode(ct))
+}
+
+/// The approval of the request in `frame` (v1 or v2 by its type) for `boot`.
+fn sealed_response(frame: &Value, boot: &str, rid: &str, pt: &[u8]) -> Value {
+    let (hid, key) = (frame["headless_id"].as_str().unwrap(), frame["eph_pub"].as_str().unwrap());
+    if frame["type"] == "unlock_request_v2" {
+        let (enc, ct) = seal_to::<XWing>(key, &hpke_info(Version::V2, hid, boot), rid, pt);
+        json!({"type": "unlock_response", "v": 2, "request_id": rid, "enc": enc, "ciphertext": ct})
+    } else {
+        let (enc, ct) = seal_to::<X25519HkdfSha256>(key, &hpke_info(Version::V1, hid, boot), rid, pt);
+        json!({"type": "unlock_response", "request_id": rid, "enc": enc, "ciphertext": ct})
+    }
 }
 
 async fn send(ws: &mut Sock, v: Value) {
@@ -366,19 +408,24 @@ async fn close(ws: &mut Sock, code: u16, reason: &str) {
 }
 
 async fn next_headless(m: &mut Mock) -> (Value, Sock) {
-    timeout(WAIT, m.headless.recv()).await.expect("an unlock_request").unwrap()
+    next_headless_within(m, WAIT).await
+}
+
+/// Every request a test receives passes here, so every one is checked for the marker.
+async fn next_headless_within(m: &mut Mock, within: Duration) -> (Value, Sock) {
+    let (frame, ws) = timeout(within, m.headless.recv()).await.expect("an unlock request").unwrap();
+    assert_nonce_marker(&frame);
+    (frame, ws)
 }
 
 async fn next_keeper(m: &mut Mock) -> (Option<String>, Sock) {
     timeout(WAIT, m.keeper.recv()).await.expect("a keeper connection").unwrap()
 }
 
-/// Approve the request on `ws` like a desktop Keeper would (§5 step 3).
+/// Approve the request on `ws` like a desktop Keeper that knows its version would.
 async fn approve(ws: &mut Sock, frame: &Value, rid: &str, pt: &[u8]) {
-    let info = hpke_info(frame["headless_id"].as_str().unwrap(), BOOT);
-    let (enc, ct) = seal(frame["eph_pub"].as_str().unwrap(), &info, rid, pt);
     send(ws, json!({"type": "unlock_pending", "request_id": rid})).await;
-    send(ws, json!({"type": "unlock_response", "request_id": rid, "enc": enc, "ciphertext": ct})).await;
+    send(ws, sealed_response(frame, BOOT, rid, pt)).await;
 }
 
 async fn recv_json(ws: &mut Sock, within: Duration) -> Option<Value> {
@@ -422,7 +469,7 @@ async fn unlocks_announces_headless_and_serves_only_all_auto_fills() {
     capture_logs();
     let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 4)).await;
     let d = spawn_daemon(m.port);
-    let (_first, info, auth, mut ws) = unlocked(&mut m, Format::Sha256V2).await;
+    let (first, info, auth, mut ws) = unlocked(&mut m, Format::Sha256V2).await;
 
     assert_eq!(auth.as_deref(), Some(format!("Bearer {}", TOKEN).as_str()), "keeper socket uses the device token");
     assert_eq!(m.vault.lock().unwrap().auth, vec![format!("Bearer {}", TOKEN)], "one vault pull with the token");
@@ -469,7 +516,11 @@ async fn unlocks_announces_headless_and_serves_only_all_auto_fills() {
 
     d.abort();
     let log = log_text();
-    assert!(log.contains("comparison code"), "the comparison code is logged");
+    for key in [&first["eph_pub"], &first["v1"]["eph_pub"]] {
+        let code = comparison_code(&B64.decode(key.as_str().unwrap()).unwrap(), BOOT);
+        assert!(log.contains(&code), "the comparison code of each offered key is logged");
+    }
+    assert!(log.contains("approved with V2"));
     assert!(log.contains("served 2 field(s)") && log.contains("left for a person"));
     assert_no_secret_logged(&[]);
 }
@@ -549,9 +600,8 @@ async fn close_1013_waits_the_rate_window() {
 #[tokio::test]
 async fn close_1008_on_unlock_is_fatal() {
     capture_logs();
-    // The server's identity refusal, its malformed-frame refusal, and a reason it may
-    // add later all stop the daemon (main maps the Fatal to exit 78).
-    for reason in ["unlock_request rejected", "malformed unlock_request", "something new"] {
+    // The server's identity refusal and a reason it may add later both stop the daemon (main maps the Fatal to exit 78).
+    for reason in ["unlock_request rejected", "something new"] {
         let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 1)).await;
         let d = spawn_daemon(m.port);
         let (_first, mut ws) = next_headless(&mut m).await;
@@ -615,7 +665,7 @@ async fn close_1008_replayed_nonce_asks_again_at_once() {
     let (first, mut ws) = next_headless(&mut m).await;
     close(&mut ws, 1008, "replayed nonce").await;
     // Any backoff here would be 30 s; the retry comes well before that.
-    let (second, mut ws) = timeout(Duration::from_secs(10), m.headless.recv()).await.expect("an immediate retry").unwrap();
+    let (second, mut ws) = next_headless_within(&mut m, Duration::from_secs(10)).await;
     assert!(!d.is_finished(), "a replayed nonce never stops the daemon");
     assert_valid_request(&second, &identity());
     assert_ne!(second["nonce"], first["nonce"], "fresh nonce");
@@ -652,13 +702,154 @@ async fn a_response_that_does_not_open_spends_the_key() {
     let d = spawn_daemon(m.port);
     let (first, mut ws) = next_headless(&mut m).await;
     // Sealed with the wrong info (another boot): open fails, and the EK is gone.
-    let (enc, ct) = seal(first["eph_pub"].as_str().unwrap(), &hpke_info(&identity().headless_id(), "other-boot"), "r1", &payload(Format::Sha256V2));
     send(&mut ws, json!({"type": "unlock_pending", "request_id": "r1"})).await;
-    send(&mut ws, json!({"type": "unlock_response", "request_id": "r1", "enc": enc, "ciphertext": ct})).await;
+    send(&mut ws, sealed_response(&first, "other-boot", "r1", &payload(Format::Sha256V2))).await;
     let (second, _ws) = next_headless(&mut m).await;
     assert_ne!(second["eph_pub"], first["eph_pub"], "a spent EK is never reused");
+    assert_ne!(second["v1"]["eph_pub"], first["v1"]["eph_pub"], "the v1 key is spent with it");
     d.abort();
     assert_no_secret_logged(&[]);
+}
+
+#[tokio::test]
+async fn an_older_keeper_unlocks_through_the_v1_offer() {
+    capture_logs();
+    let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 1)).await;
+    let d = spawn_daemon(m.port);
+    let (first, mut ws) = next_headless(&mut m).await;
+    assert_valid_request(&first, &identity());
+    // The service shows an older Keeper only the v1 request; its answer has no `v`.
+    let offer = v1_offer(&first);
+    assert_nonce_marker(&offer);
+    approve(&mut ws, &offer, "r1", &payload(Format::Sha256V2)).await;
+    let (_auth, mut kws) = next_keeper(&mut m).await;
+    assert_eq!(recv_json(&mut kws, WAIT).await.unwrap()["type"], "device_info");
+    d.abort();
+    assert!(log_text().contains("approved with V1"));
+    assert_no_secret_logged(&[]);
+}
+
+#[tokio::test]
+async fn a_v1_answer_without_a_v1_offer_is_refused() {
+    capture_logs();
+    let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 1)).await;
+    let mut cfg = config(m.port);
+    cfg.allow_v1 = false;
+    let d = spawn_daemon_with(cfg);
+    let (first, mut ws) = next_headless(&mut m).await;
+    assert_signed(&first, &identity());
+    assert_eq!(first["type"], "unlock_request_v2");
+    // Nobody can seal to a v1 key that was never sent; any v1 answer must be turned away
+    // for its version, not because it happens not to open.
+    let mut v1 = first.clone();
+    v1["type"] = json!("unlock_request");
+    v1["eph_pub"] = vectors()["hpke"]["recipient_pk"].clone();
+    approve(&mut ws, &v1, "r1", &payload(Format::Sha256V2)).await;
+    let (second, mut ws) = next_headless(&mut m).await;
+    assert!(log_text().contains("V1 answer to a request that did not offer it"));
+    assert_ne!(second["eph_pub"], first["eph_pub"], "the refused answer spent the keys");
+    assert!(m.keeper.try_recv().is_err(), "not unlocked");
+
+    // With v1 off there is no fallback either.
+    close(&mut ws, 1008, "malformed unlock_request").await;
+    let err = timeout(WAIT, d).await.expect("run returns").unwrap().expect_err("1008 stops the daemon");
+    assert!(err.0.contains("malformed unlock_request"), "{}", err.0);
+    assert_no_secret_logged(&[]);
+}
+
+#[tokio::test]
+async fn a_service_without_v2_gets_a_marked_v1_request() {
+    capture_logs();
+    let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 1)).await;
+    let mut cfg = config(m.port);
+    cfg.retry_min = Duration::from_secs(30); // the fallback must not wait for a backoff
+    let d = spawn_daemon_with(cfg);
+    let (first, mut ws) = next_headless(&mut m).await;
+    assert_valid_request(&first, &identity());
+    close(&mut ws, 1008, "malformed unlock_request").await;
+
+    let (plain, mut ws) = next_headless_within(&mut m, Duration::from_secs(10)).await;
+    assert_eq!(plain["type"], "unlock_request", "plain v1 after the refusal");
+    assert_signed(&plain, &identity());
+    assert_ne!(plain["nonce"], first["nonce"], "fresh nonce");
+    assert_eq!(plain["eph_pub"], first["v1"]["eph_pub"], "the unspent v1 key, so its logged code still holds");
+    // The request expires unanswered: the next round tries v2 first again.
+    send(&mut ws, json!({"type": "unlock_pending", "request_id": "r1"})).await;
+    send(&mut ws, json!({"type": "unlock_resolved", "request_id": "r1", "status": "timeout"})).await;
+    let (again, mut ws) = next_headless(&mut m).await;
+    assert_valid_request(&again, &identity());
+    close(&mut ws, 1008, "malformed unlock_request").await;
+
+    let (plain, mut ws) = next_headless(&mut m).await;
+    assert_eq!(plain["type"], "unlock_request");
+    approve(&mut ws, &plain, "r2", &payload(Format::Sha256V2)).await;
+    let (_auth, mut kws) = next_keeper(&mut m).await;
+    assert_eq!(recv_json(&mut kws, WAIT).await.unwrap()["type"], "device_info");
+    d.abort();
+    assert!(log_text().contains("does not accept the post-quantum unlock"), "the fallback is a WARN");
+    assert_no_secret_logged(&[]);
+}
+
+/// One round against a service from before v2: it refuses the v2 request as malformed and
+/// closes the v1 request that follows with 1008 `reason`. Returns when that close was sent.
+async fn refuse_round_without_v2(m: &mut Mock, (v2, mut ws): (Value, Sock), reason: &str) -> tokio::time::Instant {
+    assert_eq!(v2["type"], "unlock_request_v2", "every round starts with v2");
+    close(&mut ws, 1008, "malformed unlock_request").await;
+    let (plain, mut ws) = next_headless(m).await;
+    assert_eq!(plain["type"], "unlock_request", "plain v1 after the refusal");
+    let t = tokio::time::Instant::now();
+    close(&mut ws, 1008, reason).await;
+    t
+}
+
+#[tokio::test]
+async fn repeated_replayed_nonces_back_off_without_v2_too() {
+    capture_logs();
+    let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 1)).await;
+    let mut cfg = config(m.port);
+    cfg.retry_min = Duration::from_millis(600);
+    cfg.retry_max = Duration::from_millis(1200);
+    let d = spawn_daemon_with(cfg);
+    let first = next_headless(&mut m).await;
+    refuse_round_without_v2(&mut m, first, "replayed nonce").await;
+    let second = next_headless(&mut m).await;
+    let t = refuse_round_without_v2(&mut m, second, "replayed nonce").await;
+    let _third = next_headless(&mut m).await;
+    assert!(t.elapsed() >= Duration::from_millis(600), "the second replay waits retry_min, not {:?}", t.elapsed());
+    assert!(!d.is_finished());
+    d.abort();
+}
+
+#[tokio::test]
+async fn stale_clock_waits_grow_without_v2_too() {
+    capture_logs();
+    let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 1)).await;
+    let mut cfg = config(m.port);
+    cfg.skew_retry_min = Duration::from_millis(600);
+    cfg.skew_retry_max = Duration::from_millis(1200);
+    let d = spawn_daemon_with(cfg);
+    let mut round = next_headless(&mut m).await;
+    for wait in [600, 1200].map(Duration::from_millis) {
+        let t = refuse_round_without_v2(&mut m, round, "stale timestamp").await;
+        round = next_headless(&mut m).await;
+        assert!(t.elapsed() >= wait, "waited {:?}, not {:?}", t.elapsed(), wait);
+    }
+    assert!(!d.is_finished());
+    d.abort();
+}
+
+#[tokio::test]
+async fn a_malformed_refusal_of_the_v1_fallback_is_fatal() {
+    capture_logs();
+    let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 1)).await;
+    let d = spawn_daemon(m.port);
+    for _ in 0..2 {
+        let (_frame, mut ws) = next_headless(&mut m).await;
+        close(&mut ws, 1008, "malformed unlock_request").await;
+    }
+    let err = timeout(WAIT, d).await.expect("run returns").unwrap().expect_err("never a loop of refusals");
+    assert!(err.0.contains("malformed unlock_request"), "{}", err.0);
+    assert!(timeout(QUIET, m.headless.recv()).await.is_err());
 }
 
 async fn assert_relocks(m: &mut Mock, first: &Value) {

@@ -229,23 +229,25 @@ At start the daemon logs:
 ```
 hardening: RLIMIT_CORE=0, PR_SET_DUMPABLE 0, mlockall(MCL_CURRENT|MCL_FUTURE); swap is off or encrypted
 rb-keeperd 0.2.2 for hk1_… at https://rb.all-completed.com/
-unlock: hk1_… on boot <boot id> — comparison code ABCD-1234 (check it on the Keeper before approving)
+unlock: hk1_… on boot <boot id> — comparison code ABCD-1234 (check it on the Keeper before approving; a Keeper without post-quantum unlock shows 5678-EF90)
 unlock: request req_… is waiting for a Keeper
 ```
 
 The desktop Keeper shows an approval for **<host>** with a code:
 
-- If it matches the code in the log, press **Approve**.
+- If it matches the code in the log, press **Approve**. A desktop Keeper from before
+  unlock v2 shows the second code instead. The approval then works, but is sealed with
+  X25519 only; update that Keeper.
 - If it doesn't match, or you didn't expect a request, press **Deny**. The daemon
   then waits about an hour before it asks again.
 
 An unanswered request expires after 300 s. The daemon then asks again with a fresh
-request and the same code (the code changes only when the ephemeral key does).
+request and the same code (the code changes only when the ephemeral keys do).
 
 After approval the log shows:
 
 ```
-unlock: approved (vault format …)
+unlock: approved with V2 (vault format …)
 keeper: connected as hk1_… (<host>)
 vault: version N with M fields and K cards
 ```
