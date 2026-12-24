@@ -168,7 +168,8 @@ Keeper never answers one.
   secret appears in them.
 - **The ephemeral keys are types of `x25519-dalek` and `x-wing`**, which wipe them only with
   their `zeroize` feature. Both are direct dependencies only to keep that feature on, and a
-  compile-time check in `unlock.rs` fails the build if it is lost.
+  compile-time check in `unlock.rs` fails the build if it is lost. Copies that these crates
+  or `hpke` leave on the stack while generating a key or opening an answer are not covered.
 
 ### macOS: weaker guarantees
 
