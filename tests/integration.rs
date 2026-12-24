@@ -14,11 +14,16 @@ use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
 use hpke::kem::{X25519HkdfSha256, XWing};
 use hpke::{Deserializable, Kem, OpModeS, Serializable};
+use rustls::crypto::aws_lc_rs::{self, kx_group};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
+use rustls::pki_types::PrivateKeyDer;
+use rustls::{HandshakeKind, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, SupportedProtocolVersion};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+use tokio_rustls::LazyConfigAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -29,6 +34,7 @@ use url::Url;
 
 use rb_keeperd::daemon::{self, Config};
 use rb_keeperd::identity::Identity;
+use rb_keeperd::tls;
 use rb_keeperd::unlock::{comparison_code, hpke_info, RequestFields, Version, NONCE_MARKER, SUITE_V2};
 use rb_keeperd::vault::{encrypt_for_tests, Format};
 
@@ -1049,4 +1055,176 @@ async fn a_changed_default_applies_after_the_next_pull() {
     assert!(v.methods.iter().all(|m| m == "GET"), "never a PUT");
     drop(v);
     assert_no_secret_logged(&CARD_MARKS);
+}
+
+// ───────────────────────────── TLS key exchange ─────────────────────────────
+
+const HEADLESS: &str = "/api/keeper/headless/ws";
+const KEEPER: &str = "/api/keeper/ws";
+const VAULT: &str = "/api/vault";
+
+/// One TLS connection the daemon made: what its ClientHello offered (in order) and
+/// what the handshake settled on.
+struct Handshake {
+    path: String,
+    offered: Vec<NamedGroup>,
+    group: NamedGroup,
+    version: ProtocolVersion,
+    /// `FullWithHelloRetryRequest` when the ClientHello had no key share for `group`.
+    kind: HandshakeKind,
+}
+
+/// A TLS server with a throwaway certificate in front of the mock: it decrypts, notes
+/// the handshake and forwards the bytes.
+struct TlsFront {
+    port: u16,
+    roots: RootCertStore,
+    server: Arc<Mutex<Arc<ServerConfig>>>,
+    certificate: rcgen::CertifiedKey<rcgen::KeyPair>,
+    seen: Arc<Mutex<Vec<Handshake>>>,
+}
+
+impl TlsFront {
+    async fn start(mock_port: u16, groups: &[&'static dyn SupportedKxGroup], versions: &[&'static SupportedProtocolVersion]) -> TlsFront {
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.cert.der().clone()).unwrap();
+        let server = Arc::new(Mutex::new(server_config(&certificate, groups, versions)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (current, log) = (server.clone(), seen.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                let (server, log) = (current.lock().unwrap().clone(), log.clone());
+                tokio::spawn(async move {
+                    let hello = LazyConfigAcceptor::new(Default::default(), stream).await.expect("a ClientHello");
+                    let offered = hello.client_hello().named_groups().unwrap_or_default().to_vec();
+                    let mut stream = hello.into_stream(server).await.expect("the TLS handshake");
+                    let mut head = vec![0u8; 8192];
+                    let n = stream.read(&mut head).await.unwrap();
+                    let path = String::from_utf8_lossy(&head[..n]).split_whitespace().nth(1).unwrap_or("").to_string();
+                    let conn = stream.get_ref().1;
+                    log.lock().unwrap().push(Handshake {
+                        path,
+                        offered,
+                        group: conn.negotiated_key_exchange_group().expect("a fresh key exchange").name(),
+                        version: conn.protocol_version().unwrap(),
+                        kind: conn.handshake_kind().unwrap(),
+                    });
+                    let mut mock = TcpStream::connect(("127.0.0.1", mock_port)).await.unwrap();
+                    mock.write_all(&head[..n]).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut mock).await;
+                });
+            }
+        });
+        TlsFront { port, roots, server, certificate, seen }
+    }
+
+    /// From now on, handshake like a server with these groups.
+    fn switch_to(&self, groups: &[&'static dyn SupportedKxGroup]) {
+        *self.server.lock().unwrap() = server_config(&self.certificate, groups, rustls::ALL_VERSIONS);
+    }
+
+    /// The daemon's own config, trusting this server's certificate instead of the
+    /// public roots.
+    fn daemon_config(&self) -> Config {
+        let mut c = config(self.port);
+        c.server = Url::parse(&format!("https://localhost:{}/", self.port)).unwrap();
+        c.tls = tls::client_config(self.roots.clone());
+        c
+    }
+
+    /// Checks that all three kinds of connection were made, each offering the hybrid
+    /// group first, and that every one settled on `group` and `version`. Each must have
+    /// sent a key share for `group` right away, except for P-256, which it never does.
+    fn assert_all(&self, group: NamedGroup, version: ProtocolVersion) {
+        let kind = if group == NamedGroup::secp256r1 { HandshakeKind::FullWithHelloRetryRequest } else { HandshakeKind::Full };
+        let seen = self.seen.lock().unwrap();
+        for path in [HEADLESS, KEEPER, VAULT] {
+            let mine: Vec<&Handshake> = seen.iter().filter(|h| h.path == path).collect();
+            assert!(!mine.is_empty(), "no TLS connection for {}", path);
+            for h in mine {
+                assert_eq!(h.offered.first(), Some(&NamedGroup::X25519MLKEM768), "{} offered {:?}", path, h.offered);
+                assert!(h.offered.contains(&NamedGroup::X25519), "{} offers no classical fallback: {:?}", path, h.offered);
+                assert_eq!((h.group, h.version, h.kind), (group, version, kind), "{}", path);
+            }
+        }
+    }
+}
+
+fn server_config(
+    certificate: &rcgen::CertifiedKey<rcgen::KeyPair>,
+    groups: &[&'static dyn SupportedKxGroup],
+    versions: &[&'static SupportedProtocolVersion],
+) -> Arc<ServerConfig> {
+    let provider = CryptoProvider { kx_groups: groups.to_vec(), ..aws_lc_rs::default_provider() };
+    let key = PrivateKeyDer::try_from(certificate.signing_key.serialize_der()).unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.cert.der().clone()], key)
+        .unwrap();
+    Arc::new(config)
+}
+
+/// Unlock, pull the vault and answer a fill, all over TLS.
+async fn unlock_and_fill_over_tls(groups: &[&'static dyn SupportedKxGroup], versions: &[&'static SupportedProtocolVersion]) -> TlsFront {
+    capture_logs();
+    let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 1)).await;
+    let front = TlsFront::start(m.port, groups, versions).await;
+    let d = spawn_daemon_with(front.daemon_config());
+    let (_first, _info, _auth, mut ws) = unlocked(&mut m, Format::Sha256V2).await;
+    send(&mut ws, fill_request("r-tls", json!([{"selector": "#user"}]))).await;
+    let answer = recv_json(&mut ws, WAIT).await.expect("a fill over TLS");
+    assert_eq!(answer["values"], json!([{"selector": "#user", "value": USER_VALUE}]));
+    d.abort();
+    assert_no_secret_logged(&[]);
+    front
+}
+
+#[tokio::test]
+async fn https_and_websocket_negotiate_the_hybrid_group() {
+    let front = unlock_and_fill_over_tls(&[kx_group::X25519MLKEM768, kx_group::X25519], rustls::ALL_VERSIONS).await;
+    front.assert_all(NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3);
+}
+
+#[tokio::test]
+async fn classical_only_servers_still_work() {
+    let front = unlock_and_fill_over_tls(&[kx_group::X25519], rustls::ALL_VERSIONS).await;
+    front.assert_all(NamedGroup::X25519, ProtocolVersion::TLSv1_3);
+    let front = unlock_and_fill_over_tls(&[kx_group::SECP256R1], rustls::ALL_VERSIONS).await;
+    front.assert_all(NamedGroup::secp256r1, ProtocolVersion::TLSv1_3);
+    let front = unlock_and_fill_over_tls(&[kx_group::X25519], &[&rustls::version::TLS12]).await;
+    front.assert_all(NamedGroup::X25519, ProtocolVersion::TLSv1_2);
+}
+
+/// One classical handshake must not keep later ones classical: rustls's session store
+/// would remember the group and send a key share for that one only.
+#[tokio::test]
+async fn a_classical_answer_does_not_stick() {
+    capture_logs();
+    let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 1)).await;
+    let front = TlsFront::start(m.port, &[kx_group::X25519], rustls::ALL_VERSIONS).await;
+    let d = spawn_daemon_with(front.daemon_config());
+    let (_first, _info, _auth, mut ws) = unlocked(&mut m, Format::Sha256V2).await;
+    front.assert_all(NamedGroup::X25519, ProtocolVersion::TLSv1_3);
+
+    front.seen.lock().unwrap().clear();
+    front.switch_to(&[kx_group::X25519, kx_group::X25519MLKEM768]);
+    // Locks the daemon, so it opens all of its connections again.
+    close(&mut ws, 1008, "revoked").await;
+    let _again = unlocked(&mut m, Format::Sha256V2).await;
+    d.abort();
+    front.assert_all(NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3);
+}
+
+/// The TLS tests swap the trusted roots; this is the config `run` really uses.
+#[test]
+fn the_production_config_prefers_the_hybrid_group() {
+    let c = Config::new(Url::parse("https://rb.example/").unwrap(), "h".into(), "b".into());
+    let groups: Vec<NamedGroup> = c.tls.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+    assert_eq!(groups, [NamedGroup::X25519MLKEM768, NamedGroup::X25519, NamedGroup::secp256r1, NamedGroup::secp384r1]);
 }

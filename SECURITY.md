@@ -13,9 +13,14 @@ Use GitHub's **private vulnerability reporting** on this repository
   never sees plaintext.
 - **Unlock v2 seals that answer to a hybrid post-quantum key** (X-Wing: ML-KEM-768 +
   X25519), so a recorded answer stays closed even if X25519 is broken later. It does not
-  protect answers already sent with v1, unlocks approved on a Keeper that only knows v1, or
-  the TLS connections. A desktop Keeper with v2 refuses a request from this daemon that was
-  downgraded to v1. See README "What unlock v2 protects".
+  protect answers already sent with v1, or unlocks approved on a Keeper that only knows v1.
+  A desktop Keeper with v2 refuses a request from this daemon that was downgraded to v1.
+  See README "What unlock v2 protects".
+- **Recorded traffic:** the daemon's TLS connections prefer a hybrid post-quantum key
+  exchange (X25519MLKEM768), so a recording made today stays closed even if X25519 is
+  broken later. This needs a server that supports it; with any other server the key
+  exchange is classical. It does not cover certificates and signatures, or what
+  happens behind the server's TLS endpoint. See README "Post-quantum key exchange".
 - Nothing depends on this code or the rbkeeper-unlock specs being secret.
 - **Root on the host can read the vault while the daemon is unlocked.** See README
   "Limits" and DEPLOY.md §0. Enroll only hosts whose root you trust.

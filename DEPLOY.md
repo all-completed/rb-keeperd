@@ -94,7 +94,7 @@ applies too; `file` also says `statically linked` (or `static-pie linked`).
 # As a normal user on <host> (not root): toolchain + source.
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
-sudo apt-get install -y build-essential pkg-config git   # or the distro's equivalent; needs a C compiler (ring); rustc ≥ 1.88
+sudo apt-get install -y build-essential pkg-config git   # or the distro's equivalent; needs a C compiler (aws-lc); rustc ≥ 1.88
 
 git clone https://github.com/all-completed/rb-keeperd.git && cd rb-keeperd
 
@@ -228,7 +228,7 @@ At start the daemon logs:
 
 ```
 hardening: RLIMIT_CORE=0, PR_SET_DUMPABLE 0, mlockall(MCL_CURRENT|MCL_FUTURE); swap is off or encrypted
-rb-keeperd 0.3.0 for hk1_… at https://rb.all-completed.com/
+rb-keeperd 0.3.1 for hk1_… at https://rb.all-completed.com/
 unlock: hk1_… on boot <boot id> — comparison code ABCD-1234 (check it on the Keeper before approving; a Keeper without post-quantum unlock shows 5678-EF90)
 unlock: request req_… is waiting for a Keeper
 ```

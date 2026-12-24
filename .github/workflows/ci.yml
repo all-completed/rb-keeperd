@@ -44,6 +44,18 @@ jobs:
         run: |
           cargo build --release --locked
           ci/smoke.sh target/release/rbkeeperd
+      # The release's Linux targets, built as in release.yml: aws-lc is C and assembly, so
+      # a musl-only build failure would otherwise first show up on a release tag.
+      - name: Static musl build + smoke test
+        if: runner.os == 'Linux'
+        run: |
+          target="$(uname -m)-unknown-linux-musl"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add "$target"
+          export "CC_${target//-/_}=musl-gcc"
+          cargo build --release --locked --target "$target"
+          ci/smoke.sh "target/$target/release/rbkeeperd"
 
   deny:
     name: cargo deny
