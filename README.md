@@ -81,8 +81,9 @@ Exit codes:
      nonce and ts. Deny means about 60 min of backoff; 1013 means waiting the hour.
      1008 `stale timestamp` (clock off by more than 120 s) logs `clock is off — check NTP`
      and asks again after 30 s, 60 s, … capped at 5 min; 1008 `replayed nonce` asks again
-     at once. Both use a fresh nonce and ts and keep the same ephemeral keys. Any other
-     1008 means stop with exit 78.
+     at once, and backs off when it repeats. The v1 fallback above does not restart these
+     waits. Both use a fresh nonce and ts and keep the same ephemeral keys. Any other 1008
+     means stop with exit 78.
 3. **Keeper connection:**
    - It connects to `/api/keeper/ws` with the device token from the unlock payload and
      sends `device_info {platform: "headless"}`.

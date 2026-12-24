@@ -790,6 +790,54 @@ async fn a_service_without_v2_gets_a_marked_v1_request() {
     assert_no_secret_logged(&[]);
 }
 
+/// One round against a service from before v2: it refuses the v2 request as malformed and
+/// closes the v1 request that follows with 1008 `reason`. Returns when that close was sent.
+async fn refuse_round_without_v2(m: &mut Mock, (v2, mut ws): (Value, Sock), reason: &str) -> tokio::time::Instant {
+    assert_eq!(v2["type"], "unlock_request_v2", "every round starts with v2");
+    close(&mut ws, 1008, "malformed unlock_request").await;
+    let (plain, mut ws) = next_headless(m).await;
+    assert_eq!(plain["type"], "unlock_request", "plain v1 after the refusal");
+    let t = tokio::time::Instant::now();
+    close(&mut ws, 1008, reason).await;
+    t
+}
+
+#[tokio::test]
+async fn repeated_replayed_nonces_back_off_without_v2_too() {
+    capture_logs();
+    let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 1)).await;
+    let mut cfg = config(m.port);
+    cfg.retry_min = Duration::from_millis(600);
+    cfg.retry_max = Duration::from_millis(1200);
+    let d = spawn_daemon_with(cfg);
+    let first = next_headless(&mut m).await;
+    refuse_round_without_v2(&mut m, first, "replayed nonce").await;
+    let second = next_headless(&mut m).await;
+    let t = refuse_round_without_v2(&mut m, second, "replayed nonce").await;
+    let _third = next_headless(&mut m).await;
+    assert!(t.elapsed() >= Duration::from_millis(600), "the second replay waits retry_min, not {:?}", t.elapsed());
+    assert!(!d.is_finished());
+    d.abort();
+}
+
+#[tokio::test]
+async fn stale_clock_waits_grow_without_v2_too() {
+    capture_logs();
+    let mut m = start_mock(vault_body(Format::Sha256V2, PASSWORD, 1)).await;
+    let mut cfg = config(m.port);
+    cfg.skew_retry_min = Duration::from_millis(600);
+    cfg.skew_retry_max = Duration::from_millis(1200);
+    let d = spawn_daemon_with(cfg);
+    let mut round = next_headless(&mut m).await;
+    for wait in [600, 1200].map(Duration::from_millis) {
+        let t = refuse_round_without_v2(&mut m, round, "stale timestamp").await;
+        round = next_headless(&mut m).await;
+        assert!(t.elapsed() >= wait, "waited {:?}, not {:?}", t.elapsed(), wait);
+    }
+    assert!(!d.is_finished());
+    d.abort();
+}
+
 #[tokio::test]
 async fn a_malformed_refusal_of_the_v1_fallback_is_fatal() {
     capture_logs();

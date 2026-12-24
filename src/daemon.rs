@@ -263,10 +263,12 @@ pub async fn unlock(cfg: &Config, identity: &Identity) -> Result<UnlockPayload, 
         }
         let attempt = unlock_attempt(cfg, identity, &mut keys, offer).await;
         offer = first_offer(cfg);
-        if !matches!(attempt, Attempt::StaleClock) {
+        // Against a service without v2 every round passes through `V2Refused`, which says
+        // nothing about the clock or the nonce: it must not end a run of either refusal.
+        if !matches!(attempt, Attempt::StaleClock | Attempt::V2Refused) {
             skew.reset();
         }
-        if !matches!(attempt, Attempt::ReplayedNonce) {
+        if !matches!(attempt, Attempt::ReplayedNonce | Attempt::V2Refused) {
             replays = 0;
         }
         match attempt {
