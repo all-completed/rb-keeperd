@@ -15,6 +15,7 @@
 //! cards, also `SecretString`s). Locking drops them, which zeroizes them; so does a SIGTERM,
 //! because `main` drops the whole `run` future before exiting.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -27,12 +28,13 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{header::AUTHORIZATION, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{self, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::identity::Identity;
 use crate::serve;
+use crate::tls;
 use crate::unlock::{self, Answer, EphemeralKeys, Offer, RequestFields, UnlockPayload, Version};
 use crate::vault::{self, Vault, VaultError};
 
@@ -88,6 +90,9 @@ pub struct Config {
     /// Let Keepers and services that only know v1 unlock this daemon: the `v1` offer in
     /// a v2 request and the plain v1 fallback. On until v1 is dropped (v2 §8).
     pub allow_v1: bool,
+    /// The TLS setup of every connection, HTTPS and WebSocket (`tls`). A field so the
+    /// tests can trust their own certificate; the key exchange is the same.
+    pub tls: Arc<rustls::ClientConfig>,
 }
 
 /// The server allows 300 s for a person to answer; the daemon must not give up first.
@@ -112,6 +117,7 @@ impl Config {
             dead_after: Duration::from_secs(90),
             connect_timeout: Duration::from_secs(20),
             allow_v1: true,
+            tls: tls::client_config(tls::public_roots()),
         }
     }
 
@@ -197,7 +203,9 @@ fn now_secs() -> i64 {
 // tungstenite::Error is large; it is the crate's own type and lives briefly.
 #[allow(clippy::result_large_err)]
 async fn connect(cfg: &Config, req: tungstenite::handshake::client::Request) -> Result<Ws, tungstenite::Error> {
-    match timeout(cfg.connect_timeout, tokio_tungstenite::connect_async(req)).await {
+    let tls = Some(Connector::Rustls(cfg.tls.clone()));
+    let connecting = tokio_tungstenite::connect_async_tls_with_config(req, None, false, tls);
+    match timeout(cfg.connect_timeout, connecting).await {
         Ok(r) => r.map(|(ws, _resp)| ws),
         Err(_) => Err(tungstenite::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"))),
     }
@@ -660,6 +668,7 @@ async fn serve_loop(
 /// Returns only on a fatal refusal; SIGTERM is handled by dropping this future.
 pub async fn run(cfg: Config, identity: Identity) -> Result<(), Fatal> {
     let client = reqwest::Client::builder()
+        .use_preconfigured_tls(tls::for_http(&cfg.tls))
         .timeout(Duration::from_secs(30))
         .connect_timeout(cfg.connect_timeout)
         .redirect(reqwest::redirect::Policy::none())

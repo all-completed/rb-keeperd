@@ -135,7 +135,8 @@ v2 does **not** protect:
 - **an unlock approved on a Keeper that only knows v1**, or through a server that does. Both
   still work, with v1. While such a Keeper is connected, a dishonest server can show the
   request to that one only;
-- **the TLS connections**, which carry the device token and the encrypted vault (issue #17);
+- **the TLS connections**, which carry the device token and the encrypted vault. They have
+  their own protection, see "Post-quantum key exchange" below;
 - the Ed25519 signatures. They only have to hold at the moment they are checked.
 
 ## Reading of the spec
@@ -144,6 +145,26 @@ v2 does **not** protect:
 normalisation) are about fill fields. The daemon reads it as **`fill_request` only**.
 A `secret_request`, like a one-time code, always needs a person, so the headless
 Keeper never answers one.
+
+## Post-quantum key exchange
+
+Every TLS connection the daemon makes (HTTPS and WebSocket, both set up in `src/tls.rs`)
+offers **X25519MLKEM768** first. It is a hybrid: to read a recorded connection later,
+someone has to break both X25519 and ML-KEM-768.
+
+- **Protected**, when the server supports it: everything sent inside those connections, against
+  someone who records the traffic today and gets a quantum computer later. That is the
+  unlock messages, the device token, the encrypted vault and the filled values.
+- **Not protected:**
+  - A connection to a server without X25519MLKEM768. It still works, with a classical key
+    exchange (X25519, P-256 or P-384), and the daemon does not warn about it.
+  - The server itself, or a proxy that ends TLS in front of it, and the connections behind
+    it. TLS covers only the hop from the daemon.
+  - The unlock answer's own encryption inside TLS. With v2 it is post-quantum too, with v1
+    it is not: see "What unlock v2 protects" above.
+  - Authentication. Server certificates and the daemon's Ed25519 identity are classical. A
+    quantum computer could forge them from then on, but not to read older recordings.
+  - Traffic sent by releases before 0.3.1, which was classical.
 
 ## Limits (read before trusting it)
 
@@ -210,7 +231,7 @@ one per target (no cross toolchain, no container image):
 
 CI (`.github/workflows/ci.yml`) runs on every PR and on main, on Linux x86_64/arm64 and
 macOS arm64/Intel: `cargo test`, clippy `-D warnings`, a smoke test of the binary
-(`ci/smoke.sh`), and `cargo deny check` (`deny.toml`: advisories, licenses, sources).
+(`ci/smoke.sh`), on Linux also of the static musl build the release ships, and `cargo deny check` (`deny.toml`: advisories, licenses, sources).
 
 ## Layout and tests
 
@@ -219,6 +240,7 @@ src/identity.rs   Ed25519 identity: file checks (0600, owner, size), headless_id
 src/unlock.rs     request signing (JCS, v1 and v2), comparison codes, HPKE open of the payload
 src/vault.rs      vault pull + decrypt (both formats), secret_id check
 src/serve.rs      the silent-fill decision
+src/tls.rs        the TLS setup of both connections: key exchange groups, roots
 src/daemon.rs     the unlock / connect / serve / lock state machine
 src/hardening.rs  rlimit, dumpable/PT_DENY_ATTACH, mlockall/mlock, swap check (Linux and macOS)
 src/host.rs       boot id and host name (/proc on Linux, sysctl on macOS)

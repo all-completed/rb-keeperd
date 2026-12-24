@@ -8,5 +8,6 @@ pub mod host;
 pub mod identity;
 pub mod logging;
 pub mod serve;
+pub mod tls;
 pub mod unlock;
 pub mod vault;

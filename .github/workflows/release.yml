@@ -56,7 +56,7 @@ jobs:
           rustup toolchain install
           rustup target add "$TARGET"
           rustc --version
-      - name: musl C toolchain (ring)
+      - name: musl C toolchain (aws-lc)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
